@@ -88,6 +88,15 @@ def add_history_entry(entry: dict):
 # ─────────────────────────────────────────────
 #  Indicators
 # ─────────────────────────────────────────────
+def calc_atr(highs, lows, closes, period=14):
+    if len(closes) < period + 1:
+        return None
+    trs = []
+    for i in range(1, len(closes)):
+        tr = max(highs[i]-lows[i], abs(highs[i]-closes[i-1]), abs(lows[i]-closes[i-1]))
+        trs.append(tr)
+    return sum(trs[-period:]) / period
+
 def calc_ema(data: list[float], period: int) -> list[float]:
     k = 2 / (period + 1)
     ema = [data[0]]
@@ -233,6 +242,7 @@ def check_signal(symbol, tf, closes, highs, lows, ema7, ema25, rsi, hist, n):
                 "conds"  : [c["score"] >= 1 for c in conds],
                 "time"   : datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S"),
                 "strong" : strong,
+                "atr"    : round(calc_atr(highs, lows, closes), 4) if calc_atr(highs, lows, closes) else None,
             }
             add_history_entry(entry)
             log.info("🔔 信号 %s %s %s %d/5  price=%.2f", side.upper(), symbol, tf, score, closes[n])
