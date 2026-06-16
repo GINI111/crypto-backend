@@ -33,20 +33,42 @@ from fastapi.responses import JSONResponse
 # ─────────────────────────────────────────────
 #  CONFIG
 # ─────────────────────────────────────────────
-SYMBOLS        = ["BTC", "ETH"]
+SYMBOLS        = ["BTC", "ETH", "SOL"]   # 监控的币种
 TIMEFRAMES     = ["5m", "15m", "1h", "4h"]
 DEFAULT_TF     = "15m"
-POLL_INTERVAL  = 15          # 秒
+POLL_INTERVAL  = 15
 KLINE_LIMIT    = 1500
-MAX_HISTORY    = 200         # 历史记录上限
+MAX_HISTORY    = 200
 HISTORY_FILE   = Path("signal_history.json")
 HOST           = "0.0.0.0"
 PORT           = int(os.environ.get("PORT", 8765))
-SIGNAL_THRESH  = 4           # ≥4 分触发记录
+SIGNAL_THRESH  = 4
+
+# ─────────────────────────────────────────────
+#  TELEGRAM 配置（填入后自动推送信号）
+# ─────────────────────────────────────────────
+TG_TOKEN   = os.environ.get("TG_TOKEN",   "")   # 也可以直接写 "你的token"
+TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "")   # 也可以直接写 "你的chat_id"
 
 CST = timezone(timedelta(hours=8))
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("signal_server")
+
+# ─────────────────────────────────────────────
+#  Telegram 推送
+# ─────────────────────────────────────────────
+async def tg_send(text: str):
+    if not TG_TOKEN or not TG_CHAT_ID:
+        return
+    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
+    payload = {"chat_id": TG_CHAT_ID, "text": text, "parse_mode": "HTML"}
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=10)) as r:
+                if r.status != 200:
+                    log.warning("TG 推送失败: %d", r.status)
+    except Exception as e:
+        log.warning("TG 推送异常: %s", e)
 
 # ─────────────────────────────────────────────
 #  State
@@ -221,6 +243,43 @@ def eval_conditions(closes, highs, lows, ema7, ema25, rsi, hist, n, side):
 
     return conds
 
+def build_tg_msg(entry: dict) -> str:
+    side    = entry["side"]
+    symbol  = entry["symbol"]
+    tf      = entry["tf"]
+    score   = entry["score"]
+    price   = entry["price"]
+    strong  = entry.get("strong", False)
+    t       = entry.get("time", "")
+    atr     = entry.get("atr")
+    conds   = entry.get("conds", [])
+    cond_names_buy  = ["趋势EMA","均线斜率","MACD底背离","RSI超卖","突破前高"]
+    cond_names_sell = ["趋势EMA","均线斜率","MACD顶背离","RSI超买","跌破前低"]
+    names   = cond_names_buy if side == "buy" else cond_names_sell
+    cond_str = "  ".join(
+        f"{'✅' if hit else '❌'}{name}"
+        for hit, name in zip(conds, names)
+    )
+    is_btc  = symbol == "BTC"
+    price_str = f"${price:,.0f}" if is_btc else f"${price:,.2f}"
+    atr_str = (f"${atr:,.0f}" if is_btc else f"${atr:.4f}") if atr else "—"
+    icon    = ("🚀" if side == "buy" else "🔻") if strong else ("✅" if side == "buy" else "⚠️")
+    dir_cn  = "强烈多头开仓" if side == "buy" and strong else \
+              "多头开仓信号" if side == "buy" else \
+              "强烈空头开仓" if strong else "空头开仓信号"
+    return (
+        f"{icon} <b>{dir_cn}</b>\n"
+        f"━━━━━━━━━━━━━━\n"
+        f"币种：<b>{symbol}/USDT</b>  周期：{tf}\n"
+        f"评分：<b>{score}/5</b>  {'⭐强烈信号' if strong else ''}\n"
+        f"入场价：<b>{price_str}</b>\n"
+        f"ATR：{atr_str}\n"
+        f"━━━━━━━━━━━━━━\n"
+        f"{cond_str}\n"
+        f"━━━━━━━━━━━━━━\n"
+        f"⏱ {t}（北京时间）"
+    )
+
 def check_signal(symbol, tf, closes, highs, lows, ema7, ema25, rsi, hist, n):
     """Check both buy and sell, record if triggered."""
     for side in ("buy", "sell"):
@@ -248,6 +307,8 @@ def check_signal(symbol, tf, closes, highs, lows, ema7, ema25, rsi, hist, n):
             log.info("🔔 信号 %s %s %s %d/5  price=%.2f", side.upper(), symbol, tf, score, closes[n])
             # Broadcast to connected websocket clients
             asyncio.create_task(broadcast({"type": "new_signal", "data": entry}))
+            # Telegram push
+            asyncio.create_task(tg_send(build_tg_msg(entry)))
 
         last_scores[key] = score
 
