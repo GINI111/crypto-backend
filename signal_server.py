@@ -281,14 +281,17 @@ def build_tg_msg(entry: dict) -> str:
     )
 
 def check_signal(symbol, tf, closes, highs, lows, ema7, ema25, rsi, hist, n):
-    """Check both buy and sell, record if triggered."""
+    """Check both buy and sell, record trigger and exit events."""
     for side in ("buy", "sell"):
         key = f"{symbol}_{tf}_{side}"
         conds = eval_conditions(closes, highs, lows, ema7, ema25, rsi, hist, n, side)
         score = sum(c["score"] for c in conds)
         prev  = last_scores.get(key, -1)
+        price = closes[n]
+        atr   = calc_atr(highs, lows, closes)
+        now   = datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S")
 
-        # Record when newly crossing threshold or score increases while above threshold
+        # ── 信号触发：新触发 or 评分升级 ──
         if score >= SIGNAL_THRESH and (prev < SIGNAL_THRESH or score > prev):
             strong = score == 5
             entry = {
@@ -297,18 +300,49 @@ def check_signal(symbol, tf, closes, highs, lows, ema7, ema25, rsi, hist, n):
                 "symbol" : symbol,
                 "tf"     : tf,
                 "score"  : score,
-                "price"  : closes[n],
+                "price"  : price,
                 "conds"  : [c["score"] >= 1 for c in conds],
-                "time"   : datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S"),
+                "time"   : now,
                 "strong" : strong,
-                "atr"    : round(calc_atr(highs, lows, closes), 4) if calc_atr(highs, lows, closes) else None,
+                "status" : "active",   # active / exited
+                "atr"    : round(atr, 4) if atr else None,
             }
             add_history_entry(entry)
-            log.info("🔔 信号 %s %s %s %d/5  price=%.2f", side.upper(), symbol, tf, score, closes[n])
-            # Broadcast to connected websocket clients
+            log.info("🔔 信号触发 %s %s %s %d/5  price=%.2f", side.upper(), symbol, tf, score, price)
             asyncio.create_task(broadcast({"type": "new_signal", "data": entry}))
-            # Telegram push
             asyncio.create_task(tg_send(build_tg_msg(entry)))
+
+        # ── 信号退出：之前触发过，现在跌回阈值以下 ──
+        elif prev >= SIGNAL_THRESH and score < SIGNAL_THRESH:
+            is_btc = symbol == "BTC"
+            price_str = f"${price:,.0f}" if is_btc else f"${price:,.2f}"
+            dir_cn = "多头" if side == "buy" else "空头"
+
+            # 在历史记录中把最近同方向的 active 条目标记为 exited
+            for entry in signal_history:
+                if (entry.get("symbol") == symbol and
+                    entry.get("tf") == tf and
+                    entry.get("side") == side and
+                    entry.get("status") == "active"):
+                    entry["status"] = "exited"
+                    entry["exit_time"]  = now
+                    entry["exit_price"] = price
+                    save_history()
+                    asyncio.create_task(broadcast({"type": "signal_exit", "data": entry}))
+                    log.info("📤 信号退出 %s %s %s  exit_price=%.2f", side.upper(), symbol, tf, price)
+                    # TG 退出通知
+                    icon = "📤"
+                    tg_text = (
+                        f"{icon} <b>{dir_cn}信号退出</b>\n"
+                        f"━━━━━━━━━━━━━━\n"
+                        f"币种：<b>{symbol}/USDT</b>  周期：{tf}\n"
+                        f"退出评分：<b>{score}/5</b>（低于阈值）\n"
+                        f"退出价格：<b>{price_str}</b>\n"
+                        f"━━━━━━━━━━━━━━\n"
+                        f"⏱ {now}（北京时间）"
+                    )
+                    asyncio.create_task(tg_send(tg_text))
+                    break  # 只标记最近一条
 
         last_scores[key] = score
 
