@@ -26,7 +26,7 @@ from typing import Optional
 
 import aiohttp
 import uvicorn
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -42,7 +42,7 @@ MAX_HISTORY    = 200
 HISTORY_FILE   = Path("signal_history.json")
 HOST           = "0.0.0.0"
 PORT           = int(os.environ.get("PORT", 8765))
-SIGNAL_THRESH  = 4
+SIGNAL_THRESH  = 3           # ≥3 分就记录（前端开仓仍需≥4分）
 
 # ─────────────────────────────────────────────
 #  TELEGRAM 配置（填入后自动推送信号）
@@ -476,6 +476,44 @@ async def keepalive_ping():
             except Exception as e:
                 log.warning("Keepalive ping failed: %s", e)
             await asyncio.sleep(600)   # every 10 minutes
+
+@app.get("/api/debug")
+async def get_debug():
+    """Show current scores for all symbol/tf/side combinations"""
+    result = {}
+    for key, score in last_scores.items():
+        result[key] = score
+    return JSONResponse({
+        "last_scores": result,
+        "history_count": len(signal_history),
+        "signal_thresh": SIGNAL_THRESH,
+        "latest_data": {
+            sym: {
+                tf: {
+                    "price": latest_data[sym][tf]["closes"][-1],
+                    "updated": latest_data[sym][tf]["updated"]
+                }
+                for tf in latest_data.get(sym, {})
+            }
+            for sym in latest_data
+        }
+    })
+
+@app.post("/api/history/sync")
+async def sync_history(request: Request):
+    """Frontend pushes its localStorage history to backend for recovery after restart"""
+    try:
+        data = await request.json()
+        if isinstance(data, list) and len(data) > 0:
+            global signal_history
+            if len(signal_history) == 0:  # only restore if backend has nothing
+                signal_history = data[:MAX_HISTORY]
+                save_history()
+                log.info("从前端恢复历史记录 %d 条", len(signal_history))
+                return JSONResponse({"ok": True, "restored": len(signal_history)})
+        return JSONResponse({"ok": True, "restored": 0})
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
 
 @app.get("/api/history")
 async def get_history(limit: int = 50):
