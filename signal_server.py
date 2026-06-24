@@ -132,7 +132,8 @@ def calc_rsi(closes: list[float], period: int = 14) -> list[Optional[float]]:
         d = closes[i] - closes[i - 1]
         gains.append(max(d, 0))
         losses.append(max(-d, 0))
-    rsi: list[Optional[float]] = [None] * (period - 1)
+    # Prepend one extra None so len(rsi) == len(closes)
+    rsi: list[Optional[float]] = [None] * period   # indices 0..period-1 are None
     ag = sum(gains[:period]) / period
     al = sum(losses[:period]) / period
     rsi.append(100 if al == 0 else 100 - 100 / (1 + ag / al))
@@ -155,7 +156,11 @@ def calc_macd(closes: list[float]):
 # ─────────────────────────────────────────────
 def eval_conditions(closes, highs, lows, ema7, ema25, rsi, hist, n, side):
     """Returns list of 5 condition results [{score, partial, name}]"""
-    rv = lambda i: rsi[i] if rsi[i] is not None else 50.0
+    rsi_len = len(rsi)
+    def rv(i):
+        if i < 0 or i >= rsi_len or rsi[i] is None:
+            return 50.0
+        return rsi[i]
 
     if side == "buy":
         # C1: EMA7 > EMA25
@@ -309,8 +314,11 @@ def check_signal(symbol, tf, closes, highs, lows, ema7, ema25, rsi, hist, n):
             }
             add_history_entry(entry)
             log.info("🔔 信号触发 %s %s %s %d/5  price=%.2f", side.upper(), symbol, tf, score, price)
-            asyncio.create_task(broadcast({"type": "new_signal", "data": entry}))
-            asyncio.create_task(tg_send(build_tg_msg(entry)))
+            try:
+                asyncio.create_task(broadcast({"type": "new_signal", "data": entry}))
+                asyncio.create_task(tg_send(build_tg_msg(entry)))
+            except RuntimeError:
+                pass
 
         # ── 信号退出：之前触发过，现在跌回阈值以下 ──
         elif prev >= SIGNAL_THRESH and score < SIGNAL_THRESH:
@@ -328,12 +336,13 @@ def check_signal(symbol, tf, closes, highs, lows, ema7, ema25, rsi, hist, n):
                     entry["exit_time"]  = now
                     entry["exit_price"] = price
                     save_history()
-                    asyncio.create_task(broadcast({"type": "signal_exit", "data": entry}))
+                    try:
+                        asyncio.create_task(broadcast({"type": "signal_exit", "data": entry}))
+                    except RuntimeError:
+                        pass
                     log.info("📤 信号退出 %s %s %s  exit_price=%.2f", side.upper(), symbol, tf, price)
-                    # TG 退出通知
-                    icon = "📤"
                     tg_text = (
-                        f"{icon} <b>{dir_cn}信号退出</b>\n"
+                        f"📤 <b>{dir_cn}信号退出</b>\n"
                         f"━━━━━━━━━━━━━━\n"
                         f"币种：<b>{symbol}/USDT</b>  周期：{tf}\n"
                         f"退出评分：<b>{score}/5</b>（低于阈值）\n"
@@ -341,8 +350,11 @@ def check_signal(symbol, tf, closes, highs, lows, ema7, ema25, rsi, hist, n):
                         f"━━━━━━━━━━━━━━\n"
                         f"⏱ {now}（北京时间）"
                     )
-                    asyncio.create_task(tg_send(tg_text))
-                    break  # 只标记最近一条
+                    try:
+                        asyncio.create_task(tg_send(tg_text))
+                    except RuntimeError:
+                        pass
+                    break
 
         last_scores[key] = score
 
